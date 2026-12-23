@@ -1,0 +1,163 @@
+# capy-gate: decides whether a pull request in this repo may merge without a further check.
+# A pull request by one of the listed authors, from a branch of this repo, passes at once. Any other pull request passes
+# only when it merges into the default branch, its base branch was never changed, a listed approver approved the exact
+# head commit, every check in CAPY_REQUIRED_CHECKS succeeded, and no other check on that commit is red.
+# The job checks nothing out and runs no code from the pull request.
+name: capy-gate
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  merge_group:
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: read
+jobs:
+  capy-gate:
+    name: capy-gate
+    runs-on: ${{ vars.CI_RUNNER_2CPU || 'depot-ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - name: capy-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CAPY_LOGINS: "capy-ai[bot]"
+          # Authors whose pull requests pass at once. Anyone else is gated.
+          CAPY_OUR_AUTHORS: "Stemae90,hebbian-factory-author[bot],dependabot[bot],hebbian-ci-watch[bot]"
+          CAPY_APPROVERS: "hebbian-factory-reviewer[bot],hebbian-host-review[bot],Stemae90"
+          # The checks a gated pull request must pass. Empty = every gated pull request fails.
+          CAPY_REQUIRED_CHECKS: "TypeScript — lint + typecheck + tests,Python — lint + typecheck + tests"
+        run: |
+          python3 -I - <<'PY'
+          # capy-gate:begin
+          import json, os, re, subprocess, sys
+          GH = os.environ.get("CAPYGATE_GH", "gh")
+          OK_CONCLUSIONS = {"success", "neutral", "skipped"}
+
+          def fail(msg):
+              print("capy-gate: FAIL: %s" % msg)
+              sys.exit(1)
+
+          def api(path):
+              try:
+                  p = subprocess.run([GH, "api", "--paginate", "--slurp", path], capture_output=True, text=True, timeout=60)
+              except Exception as e:
+                  fail("LOUD: gh api %s did not run: %s" % (path, e))
+              if p.returncode != 0:
+                  fail("LOUD: gh api %s rc %d: %s" % (path, p.returncode, p.stderr.strip()[:300]))
+              try:
+                  return json.loads(p.stdout)
+              except ValueError:
+                  fail("LOUD: gh api %s answered non-JSON" % path)
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          try:
+              ev = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          except Exception as e:
+              fail("LOUD: event payload unreadable: %s" % e)
+          capy_logins = {s.strip() for s in os.environ.get("CAPY_LOGINS", "").split(",") if s.strip()}
+          approvers = {s.strip() for s in os.environ.get("CAPY_APPROVERS", "").split(",") if s.strip()}
+          required = [s.strip() for s in os.environ.get("CAPY_REQUIRED_CHECKS", "").split(",") if s.strip()]
+          ours = {s.strip() for s in os.environ.get("CAPY_OUR_AUTHORS", "").split(",") if s.strip()}
+          if not repo or not approvers or not ours:
+              fail("LOUD: GITHUB_REPOSITORY, CAPY_APPROVERS or CAPY_OUR_AUTHORS empty")
+          if ours & capy_logins:
+              fail("LOUD: CAPY_OUR_AUTHORS lists a Capy login: %s" % ",".join(sorted(ours & capy_logins)))
+
+          if event in ("pull_request", "pull_request_review"):
+              pr = ev.get("pull_request") or {}
+          elif event == "merge_group":
+              ref = (ev.get("merge_group") or {}).get("head_ref", "")
+              m = re.match(r"^refs/heads/gh-readonly-queue/.+/pr-(\d+)-[0-9a-f]{40}$", ref)
+              if not m:
+                  fail("LOUD: merge_group head_ref %r names no pull request" % ref)
+              pages = api("repos/%s/pulls/%s" % (repo, m.group(1)))
+              pr = pages[0] if isinstance(pages, list) and pages else {}
+          else:
+              fail("LOUD: unexpected event %r" % event)
+          try:
+              number = int(pr["number"])
+              head_ref = pr["head"]["ref"]
+              head_sha = pr["head"]["sha"]
+              author = pr["user"]["login"]
+          except (KeyError, TypeError, ValueError):
+              fail("LOUD: pull request payload lacks number/head/user")
+          # A deleted fork leaves head.repo null: that is not this repo, so it is gated.
+          head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or "(none)"
+
+          why = []
+          if author in capy_logins:
+              why.append("author %s is a Capy login" % author)
+          elif author not in ours:
+              why.append("author %s is not one of ours" % author)
+          if head_repo.lower() != repo.lower():
+              why.append("head from %s, not this repo (fork)" % head_repo)
+          if head_ref.lower().startswith("capy/"):
+              why.append("head %s" % head_ref)
+          if head_ref.lower().startswith("gh-readonly-queue/"):
+              why.append("head %s is a queue name any writer may push" % head_ref)
+          if not why:
+              print("capy-gate: PASS: #%d is not a Capy pull request (head %s in this repo, author %s is ours)"
+                    % (number, head_ref, author))
+              sys.exit(0)
+          print("capy-gate: #%d gated as Capy: %s" % (number, "; ".join(why)))
+
+          # The approval must cover the change that lands on the default branch. Both branches are read live.
+          if event != "merge_group":
+              pages = api("repos/%s/pulls/%d" % (repo, number))
+              pr = pages[0] if isinstance(pages, list) and pages else {}
+          base_ref = ((pr.get("base") or {}).get("ref")) or ""
+          pages = api("repos/%s" % repo)
+          default = (pages[0] if isinstance(pages, list) and pages else {}).get("default_branch") or ""
+          if not base_ref or not default:
+              fail("LOUD: #%d: base branch %r or default branch %r unreadable" % (number, base_ref, default))
+          if base_ref != default:
+              fail("#%d (Capy): merges into %s, not the default branch %s: an approval here does not review what lands "
+                   "on %s (open the pull request against %s)" % (number, base_ref, default, default, default))
+          # An approval cannot be tied to the diff the reviewer read once the base branch moved.
+          BASE_EVENTS = ("base_ref_changed", "automatic_base_change_succeeded", "automatic_base_change_failed")
+          base_changes = sorted("%s at %s" % (e.get("event"), e.get("created_at") or "?")
+                                for path in ("repos/%s/issues/%d/events" % (repo, number),
+                                             "repos/%s/issues/%d/timeline" % (repo, number))
+                                for page in api(path) for e in page if e.get("event") in BASE_EVENTS)
+          if base_changes:
+              fail("#%d (Capy): its base branch was changed (%s): an approval cannot be tied to what lands on %s, "
+                   "open a fresh pull request against %s" % (number, base_changes[-1], default, default))
+
+          reviews = [r for page in api("repos/%s/pulls/%d/reviews" % (repo, number)) for r in page]
+          latest = {}
+          for r in reviews:
+              state = r.get("state")
+              login = (r.get("user") or {}).get("login", "")
+              if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                  latest[login] = r
+          # A dismissed review keeps blocking until that same approver reviews again.
+          blocked = sorted("%s=%s" % (l, r["state"]) for l, r in latest.items()
+                           if l in approvers and r["state"] in ("CHANGES_REQUESTED", "DISMISSED"))
+          if blocked:
+              fail("#%d: changes requested or review dismissed: %s (that approver must review again)" % (number, ",".join(blocked)))
+          good = sorted(l for l, r in latest.items()
+                        if l in approvers and l not in capy_logins and r["state"] == "APPROVED" and r.get("commit_id") == head_sha)
+          if not good:
+              fail("#%d (Capy): no approval from %s on head %s" % (number, ",".join(sorted(approvers)), head_sha[:12]))
+
+          runs = [c for page in api("repos/%s/commits/%s/check-runs" % (repo, head_sha)) for c in page.get("check_runs", [])]
+          bad = sorted("%s=%s" % (c.get("name"), c.get("conclusion") or c.get("status"))
+                       for c in runs if c.get("name") != "capy-gate"
+                       and not (c.get("status") == "completed" and c.get("conclusion") in OK_CONCLUSIONS))
+          if not required:
+              fail("LOUD: #%d (Capy): CAPY_REQUIRED_CHECKS is empty, no tests to hold it to" % number)
+          missing = [n for n in required
+                     if not any(c.get("name") == n and (c.get("app") or {}).get("id") == 15368
+                                and c.get("status") == "completed" and c.get("conclusion") == "success" for c in runs)]
+          if missing:
+              fail("#%d (Capy): required checks not passed on head %s: %s (re-run capy-gate once they are)" % (number, head_sha[:12], ", ".join(missing)))
+          if bad:
+              fail("#%d (Capy): checks not green on head %s: %s (re-run capy-gate once they are)" % (number, head_sha[:12], ", ".join(bad)))
+          print("capy-gate: PASS: #%d (Capy) approved by %s on head %s, %d other check runs green" % (number, ",".join(good), head_sha[:12], len(runs)))
+          # capy-gate:end
+          PY
