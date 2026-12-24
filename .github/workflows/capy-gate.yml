@@ -1,0 +1,337 @@
+# capy-gate: decides whether a pull request in this repo may merge without a further check.
+# A pull request by one of the listed authors, from a branch of this repo, passes at once. Any other pull request passes
+# only when it merges into the default branch, its base branch was never changed, a listed approver approved the exact
+# head commit, every check in CAPY_REQUIRED_CHECKS succeeded in a run of the pull request itself, and the newest run of
+# every other check on that commit is not red. No other pull request may have been opened from the same branch. Checks
+# still running are waited for, 2.5 minutes at most.
+# The verdict is the commit status `capy-gate` on the head commit: pending while it is read, then success or failure with
+# the reason. The job, capy-gate-run, ends red when it could not post that status or crashed.
+# A pull request from a fork gets a read-only token, so nothing can be posted: open it from a branch in this repo.
+# The job checks nothing out and runs no code from the pull request.
+name: capy-gate
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  merge_group:
+# One group per pull request for both events, so two runs never write the status in the wrong order. A burst keeps the run
+# in progress and the newest one waiting; the ones dropped in between lose nothing, because every run reads the live head,
+# reviews and checks. Never cancelled in progress.
+concurrency:
+  group: capy-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: read
+  actions: read
+  statuses: write   # the verdict: the commit status `capy-gate`, nothing else
+jobs:
+  capy-gate-run:
+    name: capy-gate-run
+    runs-on: ${{ vars.CI_RUNNER_2CPU || 'depot-ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - name: capy-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CAPY_LOGINS: "capy-ai[bot]"
+          # Authors whose pull requests pass at once. Anyone else is gated.
+          CAPY_OUR_AUTHORS: "Stemae90,hebbian-factory-author[bot],dependabot[bot],hebbian-ci-watch[bot]"
+          CAPY_APPROVERS: "hebbian-factory-reviewer[bot],hebbian-host-review[bot],Stemae90"
+          # The checks a gated pull request must pass. Empty = every gated pull request fails.
+          CAPY_REQUIRED_CHECKS: "TypeScript — lint + typecheck + tests,Python — lint + typecheck + tests"
+        run: |
+          python3 -I - <<'PY'
+          # capy-gate:begin
+          import json, os, re, subprocess, sys, time, urllib.parse
+          GH = os.environ.get("CAPYGATE_GH", "gh")
+          OK_CONCLUSIONS = {"success", "neutral", "skipped"}
+          SELF = ".github/workflows/capy-gate.yml"
+          WAIT_S = int(os.environ.get("CAPY_WAIT_S", "150"))    # WAIT_S + the reads stay under the 5 min timeout
+          POLL_S = int(os.environ.get("CAPY_POLL_S", "20"))
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          target = ""   # the commit the status goes on
+
+          def post(state, reason):
+              """The verdict is a commit status. One that cannot be posted ends the run red."""
+              text = " ".join(reason.split())
+              text = text if len(text) <= 140 else text[:137] + "..."
+              args = [GH, "api", "-X", "POST", "repos/%s/statuses/%s" % (repo, target), "-f", "state=" + state,
+                      "-f", "context=capy-gate", "-f", "description=" + text]
+              if os.environ.get("GITHUB_RUN_ID"):
+                  args += ["-f", "target_url=%s/%s/actions/runs/%s" % (
+                      os.environ.get("GITHUB_SERVER_URL", "https://github.com"), repo, os.environ["GITHUB_RUN_ID"])]
+              for left in (2, 1, 0):
+                  try:
+                      p = subprocess.run(args, capture_output=True, text=True, timeout=20)
+                      err = "" if p.returncode == 0 else "rc %d: %s" % (p.returncode, p.stderr.strip()[:300])
+                  except Exception as e:
+                      err = "did not run: %s" % e
+                  if not err:
+                      print("capy-gate: status %s posted on %s" % (state, target[:12]), flush=True)
+                      return
+                  if left:
+                      time.sleep(min(POLL_S, 5))
+              print("::error::capy-gate: LOUD: status %s NOT posted on %s: %s (a pull request from a fork gets a read-only token: "
+                    "open it from a branch in this repo). The verdict was: %s" % (state, target[:12], err, reason))
+              sys.exit(1)
+
+          def fail(msg):
+              print("::error::capy-gate: FAIL: %s" % msg if "LOUD" in msg else "capy-gate: FAIL: %s" % msg, flush=True)
+              if not target:
+                  print("capy-gate: LOUD: no commit to post the status on")
+                  sys.exit(1)
+              post("failure", msg)
+              sys.exit(0)   # refused and posted: the status is the red one, this run is not
+
+          def passed_with(msg):
+              print("capy-gate: PASS: %s" % msg, flush=True)
+              post("success", msg)
+              sys.exit(0)
+
+          def api(path):
+              for left in (2, 1, 0):   # one API blip must not end a long wait red; three in a row do
+                  try:
+                      p = subprocess.run([GH, "api", "--paginate", "--slurp", path], capture_output=True, text=True, timeout=60)
+                      err = "" if p.returncode == 0 else "rc %d: %s" % (p.returncode, p.stderr.strip()[:300])
+                  except Exception as e:
+                      err = "did not run: %s" % e
+                  if not err:
+                      break
+                  if not left:
+                      fail("LOUD: gh api %s %s" % (path, err))
+                  print("::warning::capy-gate: gh api %s %s, trying again" % (path, err), flush=True)
+                  time.sleep(min(POLL_S, 5))
+              try:
+                  return json.loads(p.stdout)
+              except ValueError:
+                  fail("LOUD: gh api %s answered non-JSON" % path)
+
+          try:
+              ev = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+              sha = (ev.get("merge_group") or {}).get("head_sha") if event == "merge_group" else ev["pull_request"]["head"]["sha"]
+          except Exception as e:
+              fail("LOUD: event payload unreadable or without a head commit: %s: %s" % (type(e).__name__, e))
+          if not repo or not re.fullmatch(r"[0-9a-f]{40}", str(sha)):
+              fail("LOUD: GITHUB_REPOSITORY %r or head commit %r of event %r unreadable" % (repo, sha, event))
+          target = sha
+          post("pending", "capy-gate is reading this pull request")
+          capy_logins = {s.strip() for s in os.environ.get("CAPY_LOGINS", "").split(",") if s.strip()}
+          approvers = {s.strip() for s in os.environ.get("CAPY_APPROVERS", "").split(",") if s.strip()}
+          required = [s.strip() for s in os.environ.get("CAPY_REQUIRED_CHECKS", "").split(",") if s.strip()]
+          ours = {s.strip() for s in os.environ.get("CAPY_OUR_AUTHORS", "").split(",") if s.strip()}
+          if not approvers or not ours:
+              fail("LOUD: CAPY_APPROVERS or CAPY_OUR_AUTHORS empty")
+          if ours & capy_logins:
+              fail("LOUD: CAPY_OUR_AUTHORS lists a Capy login: %s" % ",".join(sorted(ours & capy_logins)))
+
+          if event in ("pull_request", "pull_request_review"):
+              which = (ev.get("pull_request") or {}).get("number")
+              if not isinstance(which, int):
+                  fail("LOUD: pull request payload lacks a number")
+          elif event == "merge_group":
+              ref = (ev.get("merge_group") or {}).get("head_ref", "")
+              m = re.match(r"^refs/heads/gh-readonly-queue/.+/pr-(\d+)-[0-9a-f]{40}$", ref)
+              if not m:
+                  fail("LOUD: merge_group head_ref %r names no pull request" % ref)
+              which = int(m.group(1))
+          else:
+              fail("LOUD: unexpected event %r" % event)
+          # Read live, never from the event: a re-run replays an old payload, and a run dropped from the queue is made up for by
+          # the next one only if that one judges the head as it is now.
+          pages = api("repos/%s/pulls/%d" % (repo, which))
+          pr = pages[0] if isinstance(pages, list) and pages else {}
+          try:
+              number = int(pr["number"])
+              head_ref = pr["head"]["ref"]
+              head_sha = pr["head"]["sha"]
+              author = pr["user"]["login"]
+          except (KeyError, TypeError, ValueError):
+              fail("LOUD: pull request #%s reads back without number/head/user" % which)
+          if event != "merge_group" and head_sha != target:
+              target = head_sha   # pushed since the event: the status belongs on the head that is judged
+              post("pending", "capy-gate is reading this pull request")
+
+          def gated(pr):
+              """why this pull request is treated as Capy's; empty when it is ours"""
+              author, ref = (pr.get("user") or {}).get("login") or "(none)", (pr.get("head") or {}).get("ref") or ""
+              # A deleted fork leaves head.repo null: that is not this repo, so it is gated.
+              home = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or "(none)"
+              why = []
+              if author in capy_logins:
+                  why.append("author %s is a Capy login" % author)
+              elif author not in ours:
+                  why.append("author %s is not one of ours" % author)
+              if home.lower() != repo.lower():
+                  why.append("head from %s, not this repo (fork)" % home)
+              if ref.lower().startswith("capy/"):
+                  why.append("head %s" % ref)
+              if ref.lower().startswith("gh-readonly-queue/"):
+                  why.append("head %s is a queue name any writer may push" % ref)
+              return why
+
+          head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or "(none)"
+          why = gated(pr)
+          if not why:
+              # The status sits on the commit, not on the pull request: ours must not turn it green for a Capy pull request that
+              # is open on the same commit. A queue commit belongs to one entry only.
+              if event != "merge_group":
+                  twins = sorted(p.get("number") or 0 for page in api("repos/%s/pulls?state=open&per_page=100" % repo) for p in page
+                                 if p.get("number") != number and (p.get("head") or {}).get("sha") == head_sha and gated(p))
+                  if twins:
+                      fail("#%d: its head commit is also the head of Capy pull request #%d, one status serves both: add a commit"
+                           % (number, twins[-1]))
+              passed_with("#%d is not a Capy pull request (head %s in this repo, author %s is ours)" % (number, head_ref, author))
+          print("capy-gate: #%d gated as Capy: %s" % (number, "; ".join(why)))
+
+          def wf_path(w):
+              return (w.get("path") or "").split("@")[0]
+
+          def read_wf_runs():
+              return [w for page in api("repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, head_sha))
+                      for w in page.get("workflow_runs", [])]
+
+          def source(w):
+              """head repository and branch a workflow run was started from"""
+              return ((w.get("head_repository") or {}).get("full_name") or "(none)").lower(), w.get("head_branch") or ""
+          OURS = (head_repo.lower(), head_ref)
+          PR_EVENTS = ("pull_request", "pull_request_review")
+
+          def decide(runs, wf_runs):
+              """-> (red, pending, passed): only the newest run of a check counts, per head branch, workflow, event and
+              check name. Another branch, workflow or event with the same check name is its own check, so its red still
+              counts. Newest is the workflow run started last (its id; a re-run keeps it), so re-running an old green run
+              never hides a newer red one. A newer run that skipped the check never clears an older red. Every job of
+              that name in the newest run counts. A check run no workflow run explains (another app) is judged on its
+              own. A newest run that ended without success and has no jobs (cancelled before one started) is red: it judged
+              nothing, so an older green must not stand in for it. passed: the names with a success started from this head
+              branch by an event of the pull request, all that CAPY_REQUIRED_CHECKS reads."""
+              wf = {w["check_suite_id"]: w for w in wf_runs if w.get("check_suite_id")}
+              groups, passed = {}, set()
+              for c in runs:
+                  suite = (c.get("check_suite") or {}).get("id")
+                  w = wf.get(suite) if (c.get("app") or {}).get("id") == 15368 else None
+                  if w and wf_path(w) == SELF:
+                      continue
+                  key = source(w) + (wf_path(w), w.get("event")) if w else ("own", suite, c.get("id"))
+                  groups.setdefault((key, c.get("name")), {}).setdefault(int((w or {}).get("id") or 0), []).append(c)
+                  if w and source(w) == OURS and w.get("event") in PR_EVENTS and c.get("status") == "completed" and c.get("conclusion") == "success":
+                      passed.add(c.get("name"))
+              red, pending = set(), set()
+              for (_, name), by_run in groups.items():
+                  for run_id in sorted(by_run, reverse=True):
+                      cs = by_run[run_id]
+                      for c in cs:
+                          if c.get("status") != "completed":
+                              pending.add("%s=%s" % (name, c.get("status")))
+                          elif c.get("conclusion") not in OK_CONCLUSIONS:
+                              red.add("%s=%s" % (name, c.get("conclusion")))
+                      if any(c.get("status") != "completed" or c.get("conclusion") not in ("skipped", "neutral") for c in cs):
+                          break   # this run decides; only a run that skipped the check looks further back
+              newest, suites = {}, {(c.get("check_suite") or {}).get("id") for c in runs}
+              for w in wf_runs:
+                  if wf_path(w) == SELF:
+                      continue
+                  if w.get("status") != "completed":   # a run whose jobs are not listed yet
+                      pending.add("%s=%s" % (wf_path(w), w.get("status")))
+                  key = source(w) + (wf_path(w), w.get("event"))
+                  newest[key] = max(newest.get(key, w), w, key=lambda w: int(w.get("id") or 0))
+              for w in newest.values():
+                  if (w.get("status") == "completed" and w.get("conclusion") not in OK_CONCLUSIONS
+                          and w.get("check_suite_id") not in suites):
+                      red.add("%s=%s before any job" % (wf_path(w), w.get("conclusion")))
+              return sorted(red), sorted(pending), passed
+
+          # A body edit starts this check beside other checks, and nothing starts it again when they end. So an approved
+          # head waits for them, and every round reads base, head, reviews and checks afresh. A red check or a missing
+          # approval ends it at once.
+          if head_repo == "(none)":
+              fail("#%d (Capy): its head repository is gone, so its checks cannot be tied to it" % number)
+          deadline = time.monotonic() + WAIT_S
+          while True:
+              # G1: the approval must review the change that lands on the default branch. Base and default branch are read
+              # live (a re-run replays an old event payload), and a base change voids every review submitted before it.
+              pages = api("repos/%s/pulls/%d" % (repo, number))
+              pr = pages[0] if isinstance(pages, list) and pages else {}
+              live_sha = (pr.get("head") or {}).get("sha") or ""
+              if live_sha != head_sha:
+                  fail("#%d (Capy): its head is now %s, not %s: that head has its own capy-gate run"
+                       % (number, live_sha[:12] or "(unreadable)", head_sha[:12]))
+              base_ref = ((pr.get("base") or {}).get("ref")) or ""
+              pages = api("repos/%s" % repo)
+              default = (pages[0] if isinstance(pages, list) and pages else {}).get("default_branch") or ""
+              if not base_ref or not default:
+                  fail("LOUD: #%d: base branch %r or default branch %r unreadable" % (number, base_ref, default))
+              if base_ref != default:
+                  fail("#%d (Capy): merges into %s, not the default branch %s: an approval here does not review what lands "
+                       "on %s (open the pull request against %s)" % (number, base_ref, default, default, default))
+              # Any base change voids the pull request for the gate: an approval cannot be tied to the diff the reviewer
+              # read (it may be posted after a retarget yet review the old base), and GitHub's own retarget of a stacked
+              # PR (automatic_base_change_*) carries the same risk. Both endpoints are read: GitHub documents these events
+              # on issue events, and the timeline returned base_ref_changed when measured.
+              BASE_EVENTS = ("base_ref_changed", "automatic_base_change_succeeded", "automatic_base_change_failed")
+              base_changes = sorted("%s at %s" % (e.get("event"), e.get("created_at") or "?")
+                                    for path in ("repos/%s/issues/%d/events" % (repo, number),
+                                                 "repos/%s/issues/%d/timeline" % (repo, number))
+                                    for page in api(path) for e in page if e.get("event") in BASE_EVENTS)
+              if base_changes:
+                  fail("#%d (Capy): its base branch was changed (%s): an approval cannot be tied to what lands on %s, "
+                       "open a fresh pull request against %s, from a new branch with a new commit"
+                       % (number, base_changes[-1], default, default))
+              # A check run carries no pull request number, so another pull request from this branch (into an easier base,
+              # say) could lend its green runs to this one. Closed ones count: their runs stay on the commit.
+              siblings = sorted(p.get("number") or 0 for page in api("repos/%s/pulls?state=all&per_page=100&head=%s" % (
+                                    repo, urllib.parse.quote("%s:%s" % (head_repo.split("/")[0], head_ref), safe="")))
+                                for p in page if p.get("number") != number)
+              if siblings:
+                  fail("#%d (Capy): pull request #%d was opened from the same branch %s, so its checks cannot be told apart: "
+                       "open a fresh pull request against %s, from a new branch with a new commit"
+                       % (number, siblings[-1], head_ref, default))
+
+              reviews = [r for page in api("repos/%s/pulls/%d/reviews" % (repo, number)) for r in page]
+              latest = {}
+              for r in reviews:
+                  state = r.get("state")
+                  login = (r.get("user") or {}).get("login", "")
+                  if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                      latest[login] = r
+              # A dismissed review keeps blocking until that same approver reviews again: GitHub stores a dismissed
+              # changes-request as DISMISSED.
+              blocked = sorted("%s=%s" % (l, r["state"]) for l, r in latest.items()
+                               if l in approvers and r["state"] in ("CHANGES_REQUESTED", "DISMISSED"))
+              if blocked:
+                  fail("#%d: changes requested or review dismissed: %s (that approver must review again)" % (number, ",".join(blocked)))
+              good = sorted(l for l, r in latest.items()
+                            if l in approvers and l not in capy_logins and r["state"] == "APPROVED" and r.get("commit_id") == head_sha)
+              if not good:
+                  fail("#%d (Capy): no approval from %s on head %s" % (number, ",".join(sorted(approvers)), head_sha[:12]))
+
+              if not required:
+                  fail("LOUD: #%d (Capy): CAPY_REQUIRED_CHECKS is empty, no tests to hold it to" % number)
+
+              # Workflow runs first: a check run that appears between the two reads is then judged on its own, never lost.
+              wf_runs = read_wf_runs()
+              runs = [c for page in api("repos/%s/commits/%s/check-runs" % (repo, head_sha)) for c in page.get("check_runs", [])]
+              red, pending, passed = decide(runs, wf_runs)
+              missing = [n for n in required if n not in passed]
+              if red:
+                  fail("#%d (Capy): checks not green on head %s: %s" % (number, head_sha[:12], ", ".join(red)))
+              if not pending:
+                  break
+              if time.monotonic() >= deadline:
+                  fail("#%d (Capy): checks still running on head %s after %d s: %s"
+                       % (number, head_sha[:12], WAIT_S, ", ".join(pending)))
+              print("capy-gate: #%d approved, waiting for: %s" % (number, ", ".join(pending)), flush=True)
+              time.sleep(POLL_S)
+          if missing:
+              fail("#%d (Capy): required checks not passed on head %s: %s" % (number, head_sha[:12], ", ".join(missing)))
+
+          passed_with("#%d (Capy) approved by %s on head %s, %d check runs read, none red or running"
+                      % (number, ",".join(good), head_sha[:12], len(runs)))
+          # capy-gate:end
+          PY
