@@ -5,7 +5,7 @@
 # every other check on that commit is not red. No other pull request may have been opened from the same branch. Checks
 # still running are waited for, 2.5 minutes at most.
 # The verdict is the commit status `capy-gate` on the head commit: pending while it is read, then success or failure with
-# the reason. The job, capy-gate-run, ends red only when it could not post that status.
+# the reason. The job, capy-gate-run, ends red when it could not post that status or crashed.
 # A pull request from a fork gets a read-only token, so nothing can be posted: open it from a branch in this repo.
 # The job checks nothing out and runs no code from the pull request.
 name: capy-gate
